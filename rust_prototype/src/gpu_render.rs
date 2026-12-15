@@ -22,8 +22,10 @@
 //!  - **Mutable scalars must be constructed**, e.g. `f64::new(x)` /
 //!    `i32::new(n)`, not assigned from a raw Rust literal (a raw literal
 //!    is comptime-typed and can't be reassigned from a runtime value).
-//!  - **`f64::new` takes an `f32`** — full-precision constants come from
-//!    the uploaded `fdata` buffer, not literals.
+//!  - **`f64::new` takes an `f32`**, so `f64::new(1e-300)` is 0.0. Write
+//!    full-precision constants as typed literals (`1e-300f64`) in
+//!    expressions. Keep `f64::new(x_f32)` only to initialise a variable
+//!    (see above), and only with values f32 holds well enough.
 //!  - **No `&mut` scalar out-params** and **`.min`/`.max` are ambiguous**
 //!    (`FloatOps` vs `Ord`); `select(cond, a, b)` covers both.
 //!  - **No per-thread scratch** — surface values are evaluated on demand
@@ -62,6 +64,10 @@ const M_ROOT_UNIVERSE: usize = 1;
 const M_N_MATERIALS: usize = 2;
 const M_WIDTH: usize = 3;
 const M_HEIGHT: usize = 4;
+/// Ray-march step cap, passed at run time so the march loop's trip count is
+/// not a compile-time constant (see the comment at the loop).
+const M_MAX_STEPS: usize = 5;
+const MAX_MARCH_STEPS: u32 = 4096;
 // i32-blob element offsets
 const M_OFF_SURF_TYPE: usize = 8;
 const M_OFF_SURF_BC: usize = 9;
@@ -250,6 +256,7 @@ pub fn pack_scene(
     meta[M_N_SURFACES] = geom.surfaces.len() as u32;
     meta[M_ROOT_UNIVERSE] = geom.root_universe.0;
     meta[M_N_MATERIALS] = palette.len() as u32;
+    meta[M_MAX_STEPS] = MAX_MARCH_STEPS;
 
     if idata.is_empty() {
         idata.push(0);
@@ -302,15 +309,15 @@ pub fn pack_scene(
 /// local array (avoids `&mut` scalar out-params).
 #[cube]
 fn surf_normal(
-    idata: &Array<i32>,
-    fdata: &Array<f64>,
+    idata: &[i32],
+    fdata: &[f64],
     surf_params_off: u32,
     surf_type_off: u32,
     s_idx: u32,
     x: f64,
     y: f64,
     z: f64,
-    n: &mut Array<f64>,
+    n: &mut [f64],
 ) {
     let t = idata[(surf_type_off + s_idx) as usize];
     let p = (surf_params_off + s_idx * SURF_STRIDE) as usize;
@@ -379,13 +386,7 @@ fn surf_normal(
 // ── Kernel ──────────────────────────────────────────────────────────
 
 #[cube(launch_unchecked)]
-fn raycast(
-    meta: &Array<u32>,
-    idata: &Array<i32>,
-    fdata: &Array<f64>,
-    cam: &Array<f64>,
-    out: &mut Array<u32>,
-) {
+fn raycast(meta: &[u32], idata: &[i32], fdata: &[f64], cam: &[f64], out: &mut [u32]) {
     let width = meta[M_WIDTH];
     let height = meta[M_HEIGHT];
     let pid = ABSOLUTE_POS; // usize
@@ -510,7 +511,13 @@ fn raycast(
             let mut trans = f64::new(1.0_f32);
 
             let mut done = false;
-            for _iter in 0..4096u32 {
+            // Runtime trip count from meta (MAX_MARCH_STEPS), not a constant:
+            // CubeCL 0.11's NVPTX/LLVM backend asks LLVM to fully unroll a
+            // constant-trip loop that indexes a local array, and this body
+            // unrolled 4096 times never finishes compiling
+            // (tracel-ai/cubecl#2514).
+            let max_steps = meta[M_MAX_STEPS];
+            for _iter in 0..max_steps {
                 if !done {
                     if t > tmax {
                         done = true;
@@ -695,9 +702,9 @@ fn raycast(
                                 let mut cof_y = f64::new(0.0_f32);
                                 let mut cof_z = f64::new(0.0_f32);
                                 for i in 0..depth {
-                                    cof_x = cof_x + st_offx[i as usize];
-                                    cof_y = cof_y + st_offy[i as usize];
-                                    cof_z = cof_z + st_offz[i as usize];
+                                    cof_x += st_offx[i as usize];
+                                    cof_y += st_offy[i as usize];
+                                    cof_z += st_offz[i as usize];
                                 }
                                 let hx = wx - cof_x;
                                 let hy = wy - cof_y;
@@ -765,7 +772,7 @@ fn raycast(
                                         hx,
                                         hy,
                                         hz,
-                                        &mut normal,
+                                        normal.as_mut_slice(),
                                     );
                                     nx = normal[0];
                                     ny = normal[1];
@@ -818,9 +825,9 @@ fn raycast(
                                 let mut fly = wy;
                                 let mut flz = wz;
                                 for d in 0..depth {
-                                    flx = flx - st_offx[d as usize];
-                                    fly = fly - st_offy[d as usize];
-                                    flz = flz - st_offz[d as usize];
+                                    flx -= st_offx[d as usize];
+                                    fly -= st_offy[d as usize];
+                                    flz -= st_offz[d as usize];
                                     let cci = st_cell[d as usize];
                                     let r_off =
                                         idata[(cell_region_off_a + u32::cast_from(cci)) as usize];
@@ -884,9 +891,9 @@ fn raycast(
                                             best_dist = gd;
                                         }
                                     }
-                                    plx = plx - st_offx[d as usize];
-                                    ply = ply - st_offy[d as usize];
-                                    plz = plz - st_offz[d as usize];
+                                    plx -= st_offx[d as usize];
+                                    ply -= st_offy[d as usize];
+                                    plz -= st_offz[d as usize];
                                 }
 
                                 if best_dist >= 1e29f64 {
@@ -1007,14 +1014,14 @@ fn clamp255(v: f64) -> f64 {
 
 /// Render the scene to a packed-RGB (`0xRRGGBB`) buffer on the given
 /// CubeCL runtime. Width × height pixels, row-major.
-pub fn render_rgb<R: Runtime>(
-    device: &R::Device,
+pub fn render_rgb(
+    device: &cubecl::Device,
     packed: &PackedScene,
     cam: &CameraParams,
     width: u32,
     height: u32,
 ) -> Vec<u32> {
-    let client = R::client(device);
+    let client = device.client();
 
     let mut meta = packed.meta.clone();
     meta[M_WIDTH] = width;
@@ -1043,15 +1050,15 @@ pub fn render_rgb<R: Runtime>(
 
     // SAFETY: unchecked launch, so indices must stay in range: `out` holds exactly `n_pixels` entries and the kernel writes only when `pid < width*height`, which equals `n_pixels` (both come from the same `meta`). The blob offsets in `meta` come from `pack_scene` and index within `idata`/`fdata`.
     unsafe {
-        raycast::launch_unchecked::<R>(
+        raycast::launch_unchecked(
             &client,
             CubeCount::Static(blocks, 1, 1),
             CubeDim::new_1d(threads_per_block),
-            ArrayArg::from_raw_parts(meta_h, meta.len()),
-            ArrayArg::from_raw_parts(idata_h, packed.idata.len()),
-            ArrayArg::from_raw_parts(fdata_h, packed.fdata.len()),
-            ArrayArg::from_raw_parts(cam_h, cam_arr.len()),
-            ArrayArg::from_raw_parts(out_h.clone(), n_pixels),
+            BufferArg::from_raw_parts(meta_h, meta.len()),
+            BufferArg::from_raw_parts(idata_h, packed.idata.len()),
+            BufferArg::from_raw_parts(fdata_h, packed.fdata.len()),
+            BufferArg::from_raw_parts(cam_h, cam_arr.len()),
+            BufferArg::from_raw_parts(out_h.clone(), n_pixels),
         );
     }
 
@@ -1070,8 +1077,8 @@ pub fn render_rgb_wgpu(
     width: u32,
     height: u32,
 ) -> Vec<u32> {
-    let device = cubecl::wgpu::WgpuDevice::default();
-    render_rgb::<cubecl::wgpu::WgpuRuntime>(&device, packed, cam, width, height)
+    let device = cubecl::Device::Wgpu(cubecl::wgpu::WgpuDevice::default());
+    render_rgb(&device, packed, cam, width, height)
 }
 
 #[cfg(test)]

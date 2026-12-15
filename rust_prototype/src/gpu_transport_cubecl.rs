@@ -36,9 +36,9 @@
 use cubecl::prelude::*;
 
 use crate::geometry::Geometry;
-use crate::geometry::flat::{check_gpu_supported, HostTables};
+use crate::geometry::flat::{HostTables, check_gpu_supported};
 use crate::gpu_cubecl_geom::{
-    cross_or_die, find_cell, trace_step, BC_TRANSMISSION, BC_VACUUM, FILL_MATERIAL, MAX_DEPTH_USIZE,
+    BC_TRANSMISSION, BC_VACUUM, FILL_MATERIAL, MAX_DEPTH_USIZE, cross_or_die, find_cell, trace_step,
 };
 
 // ── meta header (u32 slots) — superset of the renderer's, with the
@@ -71,6 +71,9 @@ const M_OFF_LAT_PITCH: usize = 33;
 const M_OFF_MAT_XS: usize = 35; // [σ_t, σ_a, σ_f, ν̄] × n_materials
 
 const META_LEN: usize = 40;
+
+/// π for kernel code (a named const keeps the `#[cube]` body readable).
+const PI_XS: f64 = core::f64::consts::PI;
 
 // ── Per-material constant cross sections ────────────────────────────
 
@@ -120,7 +123,11 @@ fn push_f64(blob: &mut Vec<f64>, src: &[f64]) -> u32 {
 /// `m`; the kernel reads `mat_xs[m*4 + {0,1,2,3}]`. Errors if `geom`
 /// uses a feature the CubeCL walk doesn't support yet (per-cell
 /// rotation, hex lattice) — see `check_gpu_supported`.
-pub fn pack_transport(t: &HostTables, geom: &Geometry, materials: &[ConstXs]) -> Result<PackedTransport, String> {
+pub fn pack_transport(
+    t: &HostTables,
+    geom: &Geometry,
+    materials: &[ConstXs],
+) -> Result<PackedTransport, String> {
     check_gpu_supported(geom)?;
     let mut idata: Vec<i32> = Vec::new();
     let mut fdata: Vec<f64> = Vec::new();
@@ -151,7 +158,7 @@ pub fn pack_transport(t: &HostTables, geom: &Geometry, materials: &[ConstXs]) ->
         .collect();
     meta[M_OFF_MAT_XS] = push_f64(&mut fdata, &xs_flat);
 
-    meta[M_ROOT_UNIVERSE] = geom.root_universe.0 as u32;
+    meta[M_ROOT_UNIVERSE] = geom.root_universe.0;
     meta[M_N_MATERIALS] = materials.len() as u32;
 
     if idata.is_empty() {
@@ -261,13 +268,37 @@ fn const_xs_kernel(
             let mut ts = Array::<f64>::new(3usize);
 
             let mut depth = find_cell(
-                idata, fdata, surf_params_off, surf_type_off, region_op_off, region_arg_off,
-                cell_region_off_a, cell_region_len_a, cell_fill_type_a, cell_fill_data_a,
-                univ_cells_off_base, univ_cells_len_a, univ_cell_indices_a,
-                lat_shape_off, lat_universes_off_a, lat_universes_a, lat_origin_off, lat_pitch_off,
-                root_universe, px, py, pz,
-                &mut st_cell, &mut st_offx, &mut st_offy, &mut st_offz,
-                &mut st_has_lat, &mut st_lat_id, &mut st_lat_ix, &mut st_lat_iy, &mut st_lat_iz,
+                idata,
+                fdata,
+                surf_params_off,
+                surf_type_off,
+                region_op_off,
+                region_arg_off,
+                cell_region_off_a,
+                cell_region_len_a,
+                cell_fill_type_a,
+                cell_fill_data_a,
+                univ_cells_off_base,
+                univ_cells_len_a,
+                univ_cell_indices_a,
+                lat_shape_off,
+                lat_universes_off_a,
+                lat_universes_a,
+                lat_origin_off,
+                lat_pitch_off,
+                root_universe,
+                px,
+                py,
+                pz,
+                &mut st_cell,
+                &mut st_offx,
+                &mut st_offy,
+                &mut st_offz,
+                &mut st_has_lat,
+                &mut st_lat_id,
+                &mut st_lat_ix,
+                &mut st_lat_iy,
+                &mut st_lat_iz,
             );
 
             let mut lc_coll = u32::new(0);
@@ -301,24 +332,56 @@ fn const_xs_kernel(
 
                     if mat < 0i32 {
                         trace_step(
-                            idata, fdata, surf_params_off, surf_type_off, surf_bc_off,
-                            region_op_off, region_arg_off, cell_region_off_a, cell_region_len_a,
-                            lat_origin_off, lat_pitch_off, px, py, pz, ddir[0], ddir[1], ddir[2],
-                            depth, &mut st_cell, &mut st_offx, &mut st_offy, &mut st_offz, &mut st_has_lat,
-                            &mut st_lat_id, &mut st_lat_ix, &mut st_lat_iy, &mut st_lat_iz, &mut ts,
+                            idata,
+                            fdata,
+                            surf_params_off,
+                            surf_type_off,
+                            surf_bc_off,
+                            region_op_off,
+                            region_arg_off,
+                            cell_region_off_a,
+                            cell_region_len_a,
+                            lat_origin_off,
+                            lat_pitch_off,
+                            px,
+                            py,
+                            pz,
+                            ddir[0],
+                            ddir[1],
+                            ddir[2],
+                            depth,
+                            &mut st_cell,
+                            &mut st_offx,
+                            &mut st_offy,
+                            &mut st_offz,
+                            &mut st_has_lat,
+                            &mut st_lat_id,
+                            &mut st_lat_ix,
+                            &mut st_lat_iy,
+                            &mut st_lat_iz,
+                            &mut ts,
                         );
                         let dist = ts[0];
                         let surf_idx = i32::cast_from(ts[1]);
                         let bc = i32::cast_from(ts[2]);
-                        if dist >= f64::new(1e29) {
+                        if dist >= 1e29f64 {
                             local_alive = u32::new(0);
                             lc_leak += 1;
                         } else {
                             lc_surf += 1;
                             cross_or_die(
-                                idata, fdata, surf_params_off, surf_type_off,
-                                bc, surf_idx, dist,
-                                &mut px, &mut py, &mut pz, &mut ddir, &mut local_alive,
+                                idata,
+                                fdata,
+                                surf_params_off,
+                                surf_type_off,
+                                bc,
+                                surf_idx,
+                                dist,
+                                &mut px,
+                                &mut py,
+                                &mut pz,
+                                &mut ddir,
+                                &mut local_alive,
                             );
                             if bc == BC_VACUUM {
                                 lc_leak += 1;
@@ -332,27 +395,53 @@ fn const_xs_kernel(
                         }
                     } else {
                         let sigma_t = fdata[(mat_xs_off + u32::cast_from(mat) * 4u32) as usize];
-                        let sigma_a = fdata[(mat_xs_off + u32::cast_from(mat) * 4u32 + 1u32) as usize];
-                        let sigma_f = fdata[(mat_xs_off + u32::cast_from(mat) * 4u32 + 2u32) as usize];
-                        let nu_bar = fdata[(mat_xs_off + u32::cast_from(mat) * 4u32 + 3u32) as usize];
+                        let sigma_a =
+                            fdata[(mat_xs_off + u32::cast_from(mat) * 4u32 + 1u32) as usize];
+                        let sigma_f =
+                            fdata[(mat_xs_off + u32::cast_from(mat) * 4u32 + 2u32) as usize];
+                        let nu_bar =
+                            fdata[(mat_xs_off + u32::cast_from(mat) * 4u32 + 3u32) as usize];
 
-                        if sigma_t <= f64::new(0.0) {
+                        if sigma_t <= 0.0f64 {
                             local_alive = u32::new(0);
                             lc_leak += 1;
                         } else {
                             let d_collide = -(pcg_uniform(&mut lrng).ln()) / sigma_t;
                             trace_step(
-                                idata, fdata, surf_params_off, surf_type_off, surf_bc_off,
-                                region_op_off, region_arg_off, cell_region_off_a, cell_region_len_a,
-                                lat_origin_off, lat_pitch_off, px, py, pz, ddir[0], ddir[1], ddir[2],
-                                depth, &mut st_cell, &mut st_offx, &mut st_offy, &mut st_offz, &mut st_has_lat,
-                                &mut st_lat_id, &mut st_lat_ix, &mut st_lat_iy, &mut st_lat_iz, &mut ts,
+                                idata,
+                                fdata,
+                                surf_params_off,
+                                surf_type_off,
+                                surf_bc_off,
+                                region_op_off,
+                                region_arg_off,
+                                cell_region_off_a,
+                                cell_region_len_a,
+                                lat_origin_off,
+                                lat_pitch_off,
+                                px,
+                                py,
+                                pz,
+                                ddir[0],
+                                ddir[1],
+                                ddir[2],
+                                depth,
+                                &mut st_cell,
+                                &mut st_offx,
+                                &mut st_offy,
+                                &mut st_offz,
+                                &mut st_has_lat,
+                                &mut st_lat_id,
+                                &mut st_lat_ix,
+                                &mut st_lat_iy,
+                                &mut st_lat_iz,
+                                &mut ts,
                             );
                             let dist = ts[0];
                             let surf_idx = i32::cast_from(ts[1]);
                             let bc = i32::cast_from(ts[2]);
 
-                            if dist >= f64::new(1e29) {
+                            if dist >= 1e29f64 {
                                 local_alive = u32::new(0);
                                 lc_leak += 1;
                             } else {
@@ -364,7 +453,7 @@ fn const_xs_kernel(
                                     let xi_react = pcg_uniform(&mut lrng) * sigma_t;
                                     if xi_react < sigma_a {
                                         lc_abs += 1;
-                                        if sigma_a > f64::new(0.0) {
+                                        if sigma_a > 0.0f64 {
                                             let pf = sigma_f / sigma_a;
                                             if pcg_uniform(&mut lrng) < pf {
                                                 let xi = pcg_uniform(&mut lrng);
@@ -375,8 +464,10 @@ fn const_xs_kernel(
                                                         let s = slot + k;
                                                         if s < fis_capacity {
                                                             fis_pos[(s * 3u32) as usize] = px;
-                                                            fis_pos[(s * 3u32 + 1u32) as usize] = py;
-                                                            fis_pos[(s * 3u32 + 2u32) as usize] = pz;
+                                                            fis_pos[(s * 3u32 + 1u32) as usize] =
+                                                                py;
+                                                            fis_pos[(s * 3u32 + 2u32) as usize] =
+                                                                pz;
                                                         }
                                                     }
                                                     lc_fis += n_fis;
@@ -386,8 +477,8 @@ fn const_xs_kernel(
                                         local_alive = u32::new(0);
                                     } else {
                                         let mu = 2.0 * pcg_uniform(&mut lrng) - 1.0;
-                                        let phi = 2.0 * 3.141592653589793 * pcg_uniform(&mut lrng);
-                                        let sq = (f64::new(1.0) - mu * mu).sqrt();
+                                        let phi = 2.0 * PI_XS * pcg_uniform(&mut lrng);
+                                        let sq = (1.0f64 - mu * mu).sqrt();
                                         ddir[0] = sq * phi.cos();
                                         ddir[1] = sq * phi.sin();
                                         ddir[2] = mu;
@@ -395,9 +486,18 @@ fn const_xs_kernel(
                                 } else {
                                     lc_surf += 1;
                                     cross_or_die(
-                                        idata, fdata, surf_params_off, surf_type_off,
-                                        bc, surf_idx, dist,
-                                        &mut px, &mut py, &mut pz, &mut ddir, &mut local_alive,
+                                        idata,
+                                        fdata,
+                                        surf_params_off,
+                                        surf_type_off,
+                                        bc,
+                                        surf_idx,
+                                        dist,
+                                        &mut px,
+                                        &mut py,
+                                        &mut pz,
+                                        &mut ddir,
+                                        &mut local_alive,
                                     );
                                     if bc == BC_VACUUM {
                                         lc_leak += 1;
@@ -412,13 +512,37 @@ fn const_xs_kernel(
 
                     if local_alive == 1u32 && need_refind {
                         depth = find_cell(
-                            idata, fdata, surf_params_off, surf_type_off, region_op_off, region_arg_off,
-                            cell_region_off_a, cell_region_len_a, cell_fill_type_a, cell_fill_data_a,
-                            univ_cells_off_base, univ_cells_len_a, univ_cell_indices_a,
-                            lat_shape_off, lat_universes_off_a, lat_universes_a, lat_origin_off, lat_pitch_off,
-                            root_universe, px, py, pz,
-                            &mut st_cell, &mut st_offx, &mut st_offy, &mut st_offz,
-                            &mut st_has_lat, &mut st_lat_id, &mut st_lat_ix, &mut st_lat_iy, &mut st_lat_iz,
+                            idata,
+                            fdata,
+                            surf_params_off,
+                            surf_type_off,
+                            region_op_off,
+                            region_arg_off,
+                            cell_region_off_a,
+                            cell_region_len_a,
+                            cell_fill_type_a,
+                            cell_fill_data_a,
+                            univ_cells_off_base,
+                            univ_cells_len_a,
+                            univ_cell_indices_a,
+                            lat_shape_off,
+                            lat_universes_off_a,
+                            lat_universes_a,
+                            lat_origin_off,
+                            lat_pitch_off,
+                            root_universe,
+                            px,
+                            py,
+                            pz,
+                            &mut st_cell,
+                            &mut st_offx,
+                            &mut st_offy,
+                            &mut st_offz,
+                            &mut st_has_lat,
+                            &mut st_lat_id,
+                            &mut st_lat_ix,
+                            &mut st_lat_iy,
+                            &mut st_lat_iz,
                         );
                         if depth == 0u32 {
                             local_alive = u32::new(0);
@@ -514,6 +638,7 @@ pub fn const_xs_transport<R: Runtime>(
     let threads = 64u32;
     let blocks = n.div_ceil(threads as usize) as u32;
 
+    // SAFETY: buffer lengths match their allocations (pos/dir 3n, rng 2n, alive n, fis 3*fis_capacity, atomics 6); the kernel guards on `tid < n` and on the bank capacity before writing.
     unsafe {
         const_xs_kernel::launch::<R>(
             &client,
@@ -580,11 +705,11 @@ pub fn const_xs_transport_wgpu(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::Vec3;
     use crate::geometry::cell::{self, Cell, CellFill, CellId};
     use crate::geometry::flat::build_host_tables;
     use crate::geometry::surface::{BoundaryCondition, Surface};
     use crate::geometry::universe::{Universe, UniverseId};
-    use crate::geometry::Vec3;
 
     /// A bare fissile sphere (vacuum boundary). Constant XS chosen so a
     /// fair fraction of histories fission before leaking.
@@ -705,7 +830,13 @@ mod tests {
         let device = cubecl::cuda::CudaDevice::default();
         let result = std::panic::catch_unwind(|| {
             const_xs_transport::<cubecl::cuda::CudaRuntime>(
-                &device, &packed, &pos, &dir, &seeds, 1000, n * 4,
+                &device,
+                &packed,
+                &pos,
+                &dir,
+                &seeds,
+                1000,
+                n * 4,
             )
         });
         let batch = match result {
